@@ -1,229 +1,405 @@
-import torch
-import itertools
+"""
+SHViT (Single-Head Vision Transformer) in JAX/Flax.
 
-from timm.models.vision_transformer import trunc_normal_
-from timm.models.layers import SqueezeExcite
+Converted from PyTorch implementation.
+
+NOTES:
+- TODO: BatchNorm has been replaced with GroupNorm throughout. This should be fine for
+  training from scratch, but pretrained PyTorch weights may not transfer perfectly.
+  If you see unexpected behavior, this is the first place to investigate.
+  The original uses BatchNorm which normalizes across the batch dimension and maintains
+  running statistics; GroupNorm normalizes within each sample independently.
+
+- SqueezeExcite implemented directly based on timm:
+  https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/squeeze_excite.py
+
+- fuse() methods for inference optimization are not implemented.
+"""
+
+from typing import Sequence, Literal
+import jax
+import jax.numpy as jnp
+from flax import linen as nn
 
 
-class GroupNorm(torch.nn.GroupNorm):
+# -----------------------------------------------------------------------------
+# Building Blocks
+# -----------------------------------------------------------------------------
+
+
+class SqueezeExcite(nn.Module):
     """
-    Group Normalization with 1 group.
-    Input: tensor in shape [B, C, H, W]
+    Squeeze-and-Excitation block.
+    
+    Reference: https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/squeeze_excite.py
     """
-    def __init__(self, num_channels, **kwargs):
-        super().__init__(1, num_channels, **kwargs)
-
-
-class Conv2d_BN(torch.nn.Sequential):
-    def __init__(self, a, b, ks=1, stride=1, pad=0, dilation=1,
-                 groups=1, bn_weight_init=1):
-        super().__init__()
-        self.add_module('c', torch.nn.Conv2d(
-            a, b, ks, stride, pad, dilation, groups, bias=False))
-        self.add_module('bn', torch.nn.BatchNorm2d(b))
-        torch.nn.init.constant_(self.bn.weight, bn_weight_init)
-        torch.nn.init.constant_(self.bn.bias, 0)
-
-    @torch.no_grad()
-    def fuse(self):
-        c, bn = self._modules.values()
-        w = bn.weight / (bn.running_var + bn.eps)**0.5
-        w = c.weight * w[:, None, None, None]
-        b = bn.bias - bn.running_mean * bn.weight / \
-            (bn.running_var + bn.eps)**0.5
-        m = torch.nn.Conv2d(w.size(1) * self.c.groups, w.size(
-            0), w.shape[2:], stride=self.c.stride, padding=self.c.padding, dilation=self.c.dilation, groups=self.c.groups,
-            device=c.weight.device)
-        m.weight.data.copy_(w)
-        m.bias.data.copy_(b)
-        return m
-
-
-class BN_Linear(torch.nn.Sequential):
-    def __init__(self, a, b, bias=True, std=0.02):
-        super().__init__()
-        self.add_module('bn', torch.nn.BatchNorm1d(a))
-        self.add_module('l', torch.nn.Linear(a, b, bias=bias))
-        trunc_normal_(self.l.weight, std=std)
-        if bias:
-            torch.nn.init.constant_(self.l.bias, 0)
-
-    @torch.no_grad()
-    def fuse(self):
-        bn, l = self._modules.values()
-        w = bn.weight / (bn.running_var + bn.eps)**0.5
-        b = bn.bias - self.bn.running_mean * \
-            self.bn.weight / (bn.running_var + bn.eps)**0.5
-        w = l.weight * w[None, :]
-        if l.bias is None:
-            b = b @ self.l.weight.T
-        else:
-            b = (l.weight @ b[:, None]).view(-1) + self.l.bias
-        m = torch.nn.Linear(w.size(1), w.size(0))
-        m.weight.data.copy_(w)
-        m.bias.data.copy_(b)
-        return m
-
-
-class PatchMerging(torch.nn.Module):
-    def __init__(self, dim, out_dim):
-        super().__init__()
-        hid_dim = int(dim * 4)
-        self.conv1 = Conv2d_BN(dim, hid_dim, 1, 1, 0)
-        self.act = torch.nn.ReLU()
-        self.conv2 = Conv2d_BN(hid_dim, hid_dim, 3, 2, 1, groups=hid_dim)
-        self.se = SqueezeExcite(hid_dim, .25)
-        self.conv3 = Conv2d_BN(hid_dim, out_dim, 1, 1, 0)
-
-    def forward(self, x):
-        x = self.conv3(self.se(self.act(self.conv2(self.act(self.conv1(x))))))
-        return x
-
-
-class Residual(torch.nn.Module):
-    def __init__(self, m, drop=0.):
-        super().__init__()
-        self.m = m
-        self.drop = drop
-
-    def forward(self, x):
-        if self.training and self.drop > 0:
-            return x + self.m(x) * torch.rand(x.size(0), 1, 1, 1,
-                                              device=x.device).ge_(self.drop).div(1 - self.drop).detach()
-        else:
-            return x + self.m(x)
+    rd_ratio: float = 0.25
     
-    @torch.no_grad()
-    def fuse(self):
-        if isinstance(self.m, Conv2d_BN):
-            m = self.m.fuse()
-            assert(m.groups == m.in_channels)
-            identity = torch.ones(m.weight.shape[0], m.weight.shape[1], 1, 1)
-            identity = torch.nn.functional.pad(identity, [1,1,1,1])
-            m.weight += identity.to(m.weight.device)
-            return m
-        else:
-            return self
-
-
-class FFN(torch.nn.Module):
-    def __init__(self, ed, h):
-        super().__init__()
-        self.pw1 = Conv2d_BN(ed, h)
-        self.act = torch.nn.ReLU()
-        self.pw2 = Conv2d_BN(h, ed, bn_weight_init=0)
-
-    def forward(self, x):
-        x = self.pw2(self.act(self.pw1(x)))
-        return x
+    @nn.compact
+    def __call__(self, x):
+        # x: [B, H, W, C] (Flax uses channels-last)
+        C = x.shape[-1]
+        rd_channels = int(C * self.rd_ratio)
         
-
-class SHSA(torch.nn.Module):
-    """Single-Head Self-Attention"""
-    def __init__(self, dim, qk_dim, pdim):
-        super().__init__()
-        self.scale = qk_dim ** -0.5
-        self.qk_dim = qk_dim
-        self.dim = dim
-        self.pdim = pdim
-
-        self.pre_norm = GroupNorm(pdim)
-
-        self.qkv = Conv2d_BN(pdim, qk_dim * 2 + pdim)
-        self.proj = torch.nn.Sequential(torch.nn.ReLU(), Conv2d_BN(
-            dim, dim, bn_weight_init = 0))
+        # Squeeze: global average pooling
+        se = x.mean(axis=(1, 2), keepdims=True)  # [B, 1, 1, C]
         
-
-    def forward(self, x):
-        B, C, H, W = x.shape
-        x1, x2 = torch.split(x, [self.pdim, self.dim - self.pdim], dim = 1)
-        x1 = self.pre_norm(x1)
-        qkv = self.qkv(x1)
-        q, k, v = qkv.split([self.qk_dim, self.qk_dim, self.pdim], dim = 1)
-        q, k, v = q.flatten(2), k.flatten(2), v.flatten(2)
+        # Excite: FC -> ReLU -> FC -> Sigmoid
+        se = nn.Dense(rd_channels, use_bias=True)(se)
+        se = nn.relu(se)
+        se = nn.Dense(C, use_bias=True)(se)
+        se = nn.sigmoid(se)
         
-        attn = (q.transpose(-2, -1) @ k) * self.scale
-        attn = attn.softmax(dim = -1)
-        x1 = (v @ attn.transpose(-2, -1)).reshape(B, self.pdim, H, W)
-        x = self.proj(torch.cat([x1, x2], dim = 1))
-
-        return x
+        return x * se
 
 
-class BasicBlock(torch.nn.Module):
-    def __init__(self, dim, qk_dim, pdim, type):
-        super().__init__()
-        if type == "s":    # for later stages
-            self.conv = Residual(Conv2d_BN(dim, dim, 3, 1, 1, groups = dim, bn_weight_init = 0))
-            self.mixer = Residual(SHSA(dim, qk_dim, pdim))
-            self.ffn = Residual(FFN(dim, int(dim * 2)))
-        elif type == "i":   # for early stages
-            self.conv = Residual(Conv2d_BN(dim, dim, 3, 1, 1, groups = dim, bn_weight_init = 0))
-            self.mixer = torch.nn.Identity()
-            self.ffn = Residual(FFN(dim, int(dim * 2)))
+class GroupNorm(nn.Module):
+    """Group Normalization with 1 group (equivalent to LayerNorm over channels)."""
     
-    def forward(self, x):
-        return self.ffn(self.mixer(self.conv(x)))
+    @nn.compact
+    def __call__(self, x):
+        # x: [B, H, W, C]
+        return nn.GroupNorm(num_groups=1)(x)
 
 
-class SHViT(torch.nn.Module):
-    def __init__(self,
-                 in_chans=3,
-                 num_classes=1000,
-                 embed_dim=[128, 256, 384],
-                 partial_dim = [32, 64, 96],
-                 qk_dim=[16, 16, 16],
-                 depth=[1, 2, 3],
-                 types = ["s", "s", "s"],
-                 down_ops=[['subsample', 2], ['subsample', 2], ['']],
-                 distillation=False,):
-        super().__init__()
+class Conv2d_GN(nn.Module):
+    """Conv2d followed by GroupNorm (replacing BatchNorm)."""
+    features: int
+    kernel_size: int = 1
+    strides: int = 1
+    padding: int = 0
+    groups: int = 1
+    gn_init_scale: float = 1.0
+    
+    @nn.compact
+    def __call__(self, x):
+        # x: [B, H, W, C]
+        if self.padding > 0:
+            x = jnp.pad(x, ((0, 0), (self.padding, self.padding), 
+                           (self.padding, self.padding), (0, 0)))
+        
+        x = nn.Conv(
+            features=self.features,
+            kernel_size=(self.kernel_size, self.kernel_size),
+            strides=(self.strides, self.strides),
+            padding='VALID',
+            feature_group_count=self.groups,
+            use_bias=False,
+        )(x)
+        
+        # GroupNorm with 1 group, with configurable initial scale
+        x = nn.GroupNorm(
+            num_groups=1,
+            scale_init=nn.initializers.constant(self.gn_init_scale),
+            bias_init=nn.initializers.zeros,
+        )(x)
+        
+        return x
 
-        # Patch embedding
-        self.patch_embed = torch.nn.Sequential(Conv2d_BN(in_chans, embed_dim[0] // 8, 3, 2, 1), torch.nn.ReLU(),
-                           Conv2d_BN(embed_dim[0] // 8, embed_dim[0] // 4, 3, 2, 1), torch.nn.ReLU(),
-                           Conv2d_BN(embed_dim[0] // 4, embed_dim[0] // 2, 3, 2, 1), torch.nn.ReLU(),
-                           Conv2d_BN(embed_dim[0] // 2, embed_dim[0], 3, 2, 1))
 
-        self.blocks1 = []
-        self.blocks2 = []
-        self.blocks3 = []
+class GN_Linear(nn.Module):
+    """GroupNorm followed by Linear (replacing BatchNorm + Linear)."""
+    features: int
+    use_bias: bool = True
+    std: float = 0.02
+    
+    @nn.compact
+    def __call__(self, x):
+        # x: [B, C]
+        # Need to add spatial dims for GroupNorm, then remove
+        x = x[:, None, None, :]  # [B, 1, 1, C]
+        x = nn.GroupNorm(num_groups=1)(x)
+        x = x[:, 0, 0, :]  # [B, C]
+        
+        x = nn.Dense(
+            features=self.features,
+            use_bias=self.use_bias,
+            kernel_init=nn.initializers.truncated_normal(stddev=self.std),
+            bias_init=nn.initializers.zeros,
+        )(x)
+        
+        return x
 
-        # Build SHViT blocks
-        for i, (ed, kd, pd, dpth, do, t) in enumerate(
-                zip(embed_dim, qk_dim, partial_dim, depth, down_ops, types)):
-            for d in range(dpth):
-                eval('self.blocks' + str(i+1)).append(BasicBlock(ed, kd, pd, t))
-            if do[0] == 'subsample':
-                # Build SHViT downsample block
-                #('Subsample' stride)
-                blk = eval('self.blocks' + str(i+2))
-                blk.append(torch.nn.Sequential(Residual(Conv2d_BN(embed_dim[i], embed_dim[i], 3, 1, 1, groups=embed_dim[i])),
-                                    Residual(FFN(embed_dim[i], int(embed_dim[i] * 2))),))
-                blk.append(PatchMerging(*embed_dim[i:i + 2]))
-                
-                blk.append(torch.nn.Sequential(Residual(Conv2d_BN(embed_dim[i + 1], embed_dim[i + 1], 3, 1, 1, groups=embed_dim[i + 1])),
-                                    Residual(FFN(embed_dim[i + 1], int(embed_dim[i + 1] * 2))),))
-        self.blocks1 = torch.nn.Sequential(*self.blocks1)
-        self.blocks2 = torch.nn.Sequential(*self.blocks2)
-        self.blocks3 = torch.nn.Sequential(*self.blocks3)
+
+class FFN(nn.Module):
+    """Feed-forward network with two pointwise convolutions."""
+    dim: int
+    hidden_dim: int
+    
+    @nn.compact
+    def __call__(self, x):
+        x = Conv2d_GN(self.hidden_dim)(x)
+        x = nn.relu(x)
+        x = Conv2d_GN(self.dim, gn_init_scale=0.0)(x)
+        return x
+
+
+class Residual(nn.Module):
+    """Residual connection with optional stochastic depth."""
+    drop: float = 0.0
+    
+    @nn.compact
+    def __call__(self, x, sublayer_output, *, deterministic: bool = True):
+        if not deterministic and self.drop > 0:
+            # Stochastic depth: randomly drop the sublayer
+            keep_prob = 1.0 - self.drop
+            rng = self.make_rng('dropout')
+            mask = jax.random.bernoulli(rng, keep_prob, (x.shape[0], 1, 1, 1))
+            return x + sublayer_output * mask / keep_prob
+        else:
+            return x + sublayer_output
+
+
+class SHSA(nn.Module):
+    """Single-Head Self-Attention."""
+    dim: int
+    qk_dim: int
+    pdim: int  # partial dimension for attention
+    
+    @nn.compact
+    def __call__(self, x):
+        # x: [B, H, W, C]
+        B, H, W, C = x.shape
+        
+        # Split channels into attention part and bypass part
+        x1 = x[..., :self.pdim]           # [B, H, W, pdim]
+        x2 = x[..., self.pdim:]           # [B, H, W, dim - pdim]
+        
+        # Pre-norm on attention part
+        x1 = GroupNorm()(x1)
+        
+        # QKV projection
+        qkv = Conv2d_GN(self.qk_dim * 2 + self.pdim)(x1)
+        q = qkv[..., :self.qk_dim]                          # [B, H, W, qk_dim]
+        k = qkv[..., self.qk_dim:self.qk_dim*2]             # [B, H, W, qk_dim]
+        v = qkv[..., self.qk_dim*2:]                        # [B, H, W, pdim]
+        
+        # Flatten spatial dimensions
+        q = q.reshape(B, H * W, self.qk_dim)  # [B, HW, qk_dim]
+        k = k.reshape(B, H * W, self.qk_dim)  # [B, HW, qk_dim]
+        v = v.reshape(B, H * W, self.pdim)    # [B, HW, pdim]
+        
+        # Attention: (HW, qk_dim) @ (qk_dim, HW) -> (HW, HW)
+        scale = self.qk_dim ** -0.5
+        attn = (q @ k.transpose(0, 2, 1)) * scale  # [B, HW, HW]
+        attn = nn.softmax(attn, axis=-1)
+        
+        # Apply attention to values: (HW, HW) @ (HW, pdim) -> (HW, pdim)
+        x1 = (attn @ v).reshape(B, H, W, self.pdim)  # [B, H, W, pdim]
+        
+        # Concatenate and project
+        x_cat = jnp.concatenate([x1, x2], axis=-1)  # [B, H, W, dim]
+        x_out = nn.relu(x_cat)
+        x_out = Conv2d_GN(self.dim, gn_init_scale=0.0)(x_out)
+        
+        return x_out
+
+
+class BasicBlock(nn.Module):
+    """Basic SHViT block with conv, mixer (optional attention), and FFN."""
+    dim: int
+    qk_dim: int
+    pdim: int
+    block_type: Literal["s", "i"]  # "s" = with attention, "i" = identity mixer
+    drop: float = 0.0
+    
+    @nn.compact
+    def __call__(self, x, *, deterministic: bool = True):
+        residual = Residual(drop=self.drop)
+        
+        # Depthwise conv
+        conv_out = Conv2d_GN(self.dim, kernel_size=3, padding=1, 
+                             groups=self.dim, gn_init_scale=0.0)(x)
+        x = residual(x, conv_out, deterministic=deterministic)
+        
+        # Mixer (attention or identity)
+        if self.block_type == "s":
+            mixer_out = SHSA(self.dim, self.qk_dim, self.pdim)(x)
+            x = residual(x, mixer_out, deterministic=deterministic)
+        # else: identity, no change
+        
+        # FFN
+        ffn_out = FFN(self.dim, self.dim * 2)(x)
+        x = residual(x, ffn_out, deterministic=deterministic)
+        
+        return x
+
+
+class PatchMerging(nn.Module):
+    """Downsample spatial dimensions and increase channels."""
+    dim: int
+    out_dim: int
+    
+    @nn.compact
+    def __call__(self, x):
+        hid_dim = self.dim * 4
+        
+        x = Conv2d_GN(hid_dim)(x)
+        x = nn.relu(x)
+        x = Conv2d_GN(hid_dim, kernel_size=3, strides=2, padding=1, groups=hid_dim)(x)
+        x = nn.relu(x)
+        x = SqueezeExcite(rd_ratio=0.25)(x)
+        x = Conv2d_GN(self.out_dim)(x)
+        
+        return x
+
+
+class DownsampleBlock(nn.Module):
+    """Pre/post blocks around PatchMerging."""
+    in_dim: int
+    out_dim: int
+    
+    @nn.compact
+    def __call__(self, x, *, deterministic: bool = True):
+        residual = Residual()
+        
+        # Pre-downsample block
+        conv_out = Conv2d_GN(self.in_dim, kernel_size=3, padding=1, groups=self.in_dim)(x)
+        x = residual(x, conv_out, deterministic=deterministic)
+        ffn_out = FFN(self.in_dim, self.in_dim * 2)(x)
+        x = residual(x, ffn_out, deterministic=deterministic)
+        
+        # Downsample
+        x = PatchMerging(self.in_dim, self.out_dim)(x)
+        
+        # Post-downsample block
+        conv_out = Conv2d_GN(self.out_dim, kernel_size=3, padding=1, groups=self.out_dim)(x)
+        x = residual(x, conv_out, deterministic=deterministic)
+        ffn_out = FFN(self.out_dim, self.out_dim * 2)(x)
+        x = residual(x, ffn_out, deterministic=deterministic)
+        
+        return x
+
+
+class Stage(nn.Module):
+    """A stage containing multiple BasicBlocks."""
+    dim: int
+    qk_dim: int
+    pdim: int
+    depth: int
+    block_type: Literal["s", "i"]
+    drop: float = 0.0
+    
+    @nn.compact
+    def __call__(self, x, *, deterministic: bool = True):
+        for _ in range(self.depth):
+            x = BasicBlock(
+                dim=self.dim,
+                qk_dim=self.qk_dim,
+                pdim=self.pdim,
+                block_type=self.block_type,
+                drop=self.drop,
+            )(x, deterministic=deterministic)
+        return x
+
+
+# -----------------------------------------------------------------------------
+# Main Model
+# -----------------------------------------------------------------------------
+
+
+class SHViT(nn.Module):
+    """
+    Single-Head Vision Transformer.
+    
+    Args:
+        num_classes: Number of output classes. Set to 0 for feature extraction.
+        in_chans: Number of input channels.
+        embed_dim: Embedding dimensions for each stage.
+        partial_dim: Partial dimensions for attention in each stage.
+        qk_dim: Query/Key dimensions for each stage.
+        depth: Number of blocks in each stage.
+        types: Block types for each stage ("s" = with attention, "i" = identity).
+        down_ops: Downsample operations between stages.
+        distillation: Whether to use a distillation head.
+        drop: Stochastic depth drop rate.
+    """
+    num_classes: int = 1000
+    in_chans: int = 3
+    embed_dim: Sequence[int] = (128, 256, 384)
+    partial_dim: Sequence[int] = (32, 64, 96)
+    qk_dim: Sequence[int] = (16, 16, 16)
+    depth: Sequence[int] = (1, 2, 3)
+    types: Sequence[Literal["s", "i"]] = ("s", "s", "s")
+    down_ops: Sequence[Sequence[str]] = (("subsample", "2"), ("subsample", "2"), ("",))
+    distillation: bool = False
+    drop: float = 0.0
+    
+    @nn.compact
+    def __call__(self, x, *, deterministic: bool = True):
+        """
+        Args:
+            x: Input tensor of shape [B, H, W, C] (channels-last).
+            deterministic: If True, disable dropout/stochastic depth.
+        
+        Returns:
+            If distillation=False: logits of shape [B, num_classes]
+            If distillation=True and training: tuple of (logits, dist_logits)
+            If distillation=True and inference: averaged logits
+        """
+        # Patch embedding: 4 conv layers with stride 2 each (total 16x downsample)
+        x = Conv2d_GN(self.embed_dim[0] // 8, kernel_size=3, strides=2, padding=1)(x)
+        x = nn.relu(x)
+        x = Conv2d_GN(self.embed_dim[0] // 4, kernel_size=3, strides=2, padding=1)(x)
+        x = nn.relu(x)
+        x = Conv2d_GN(self.embed_dim[0] // 2, kernel_size=3, strides=2, padding=1)(x)
+        x = nn.relu(x)
+        x = Conv2d_GN(self.embed_dim[0], kernel_size=3, strides=2, padding=1)(x)
+        
+        # Stage 1
+        x = Stage(
+            dim=self.embed_dim[0],
+            qk_dim=self.qk_dim[0],
+            pdim=self.partial_dim[0],
+            depth=self.depth[0],
+            block_type=self.types[0],
+            drop=self.drop,
+        )(x, deterministic=deterministic)
+        
+        # Downsample 1 -> 2 (if specified)
+        if len(self.down_ops) > 0 and len(self.down_ops[0]) > 0 and self.down_ops[0][0] == "subsample":
+            x = DownsampleBlock(self.embed_dim[0], self.embed_dim[1])(x, deterministic=deterministic)
+        
+        # Stage 2
+        x = Stage(
+            dim=self.embed_dim[1],
+            qk_dim=self.qk_dim[1],
+            pdim=self.partial_dim[1],
+            depth=self.depth[1],
+            block_type=self.types[1],
+            drop=self.drop,
+        )(x, deterministic=deterministic)
+        
+        # Downsample 2 -> 3 (if specified)
+        if len(self.down_ops) > 1 and len(self.down_ops[1]) > 0 and self.down_ops[1][0] == "subsample":
+            x = DownsampleBlock(self.embed_dim[1], self.embed_dim[2])(x, deterministic=deterministic)
+        
+        # Stage 3
+        x = Stage(
+            dim=self.embed_dim[2],
+            qk_dim=self.qk_dim[2],
+            pdim=self.partial_dim[2],
+            depth=self.depth[2],
+            block_type=self.types[2],
+            drop=self.drop,
+        )(x, deterministic=deterministic)
+        
+        # Global average pooling
+        x = x.mean(axis=(1, 2))  # [B, C]
         
         # Classification head
-        self.head = BN_Linear(embed_dim[-1], num_classes) if num_classes > 0 else torch.nn.Identity()
-        self.distillation = distillation
-        if distillation:
-            self.head_dist = BN_Linear(embed_dim[-1], num_classes) if num_classes > 0 else torch.nn.Identity()
-
-    def forward(self, x):
-        x = self.patch_embed(x)
-        x = self.blocks1(x)
-        x = self.blocks2(x)
-        x = self.blocks3(x)
-        x = torch.nn.functional.adaptive_avg_pool2d(x, 1).flatten(1)
-        if self.distillation:
-            x = self.head(x), self.head_dist(x)
-            if not self.training:
-                x = (x[0] + x[1]) / 2
+        if self.num_classes > 0:
+            if self.distillation:
+                logits = GN_Linear(self.num_classes)(x)
+                dist_logits = GN_Linear(self.num_classes)(x)
+                
+                if deterministic:
+                    # Inference: average the two heads
+                    return (logits + dist_logits) / 2
+                else:
+                    # Training: return both
+                    return logits, dist_logits
+            else:
+                return GN_Linear(self.num_classes)(x)
         else:
-            x = self.head(x)
-        return x
+            return x
